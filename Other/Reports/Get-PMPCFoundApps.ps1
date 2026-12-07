@@ -3,7 +3,7 @@
 This script downloads application inventory data from Microsoft Graph, matches it against a list of supported products from Patch My PC, and outputs the results in specified formats (CSV or JSON).
 
 Created on:   2024-10-04
-Updated On:   2025-10-24
+Updated On:   2026-12-07
 Created by:   Ben Whitmore @PatchMyPC
 Filename:     Get-PMPCFoundApps.ps1
 
@@ -12,10 +12,28 @@ Filename:     Get-PMPCFoundApps.ps1
 The script performs the following tasks:
 1. Defines parameters for saving paths, authentication, and format choices.
 2. Downloads and parses the Patch My PC Supported Products XML.
-3. Connects to Microsoft Graph and requests application inventory reports and/or a managed device count.
+3. Connects to Microsoft Graph and requests the application inventory report (Windows and macOS), and a managed device count when -IncludeROI is used.
 4. Matches applications against supported products based on specified inclusion and exclusion patterns.
 5. Outputs matched and unmatched application results to specified file formats.
-6. Calculates the ROI based on matched applications and device counts.
+6. Optionally (with -IncludeROI) calculates the ROI and estimated cost based on matched applications and device counts.
+
+Each discovered app is matched once. Several Patch My PC products can share the same name pattern (for example the EXE, MSI and per-user versions of an app), and inventory can't tell them apart.
+In that case the app is listed against all of those products together (separated by " | ") and counted once. Products with a version pattern only match apps whose version fits it.
+
+Windows and macOS apps are both reported, with a Platform column you can filter on.
+macOS apps are only matched against products that Patch My PC also supports on macOS (those with a MacOSApp entry in the SupportedProducts XML).
+The catalog's name patterns are written for Windows display names, so a macOS app whose name differs from the Windows one won't be found.
+macOS matches show the product name without installer details (for example 'Google Chrome') and have no product Id.
+
+Every output file includes device counts: TotalDevices in the summary files, and DeviceName (AppInvRawData) or DeviceCount (AppInvAggregate) in the detailed ones.
+TotalInstances is the number of report rows: versions for AppInvAggregate, or device and version pairs for AppInvRawData.
+
+Output files saved to SavePath:
+- SupportedApps     One row per matched Patch My PC product and platform, with device counts
+- MatchedApps       Every app that matched a Patch My PC product
+- UnSupportedApps   One row per unmatched app name and platform, with device counts
+- UnmatchedApps     Every app that did not match
+- <ReportName>_<id> The raw Intune report, kept so it can be reused with -UseExistingAppReportData
 
 By default, the script writes a summary table to the console showing each matched product and the number of instances found.  
 If you would like to see additional detail (such as the matched name/version patterns and the specific app names/versions detected), run the script with the **-DetailedOutput** switch.
@@ -69,7 +87,8 @@ The authentication flow to use, either 'ApplicationCertificate', 'ApplicationCli
 The name of the report to request from Microsoft Graph. Accepts 'AppInvRawData' or 'AppInvAggregate'. Default is 'AppInvAggregate'.
 
 .PARAMETER AppInvRawData_Filter
-The filter to apply when requesting the AppInvRawData report. Default is "Platform eq 'Windows'".
+The filter to apply when requesting the AppInvRawData report. Default is no filter, so Windows and macOS apps are both included.
+Use "Platform eq 'Windows'" to only include Windows apps.
 
 .PARAMETER AppInvRawData_SelectedProperties
 An array of selected properties to include in the AppInvRawData report. Defaults to:
@@ -97,7 +116,20 @@ An array of application name patterns to exclude from the matching process. Defa
 The URL for the Patch My PC Supported Products XML file. Default is set to the official URL.
 
 .PARAMETER UseExistingAppReportData
-A switch to indicate whether to reuse existing application inventory data generated today. Default is $false.
+A switch to reuse the newest existing application inventory data file in SavePath without asking. If none is found, a new report is requested. Default is $false.
+
+.PARAMETER NoPrompt
+A switch to run without interactive prompts. An existing inventory data file is only reused if -UseExistingAppReportData is set, and Graph is disconnected at the end.
+This is turned on automatically for the ApplicationCertificate and ApplicationClientSecret authentication flows. Default is $false.
+
+.PARAMETER ReportTimeoutMinutes
+How long to wait for Intune to finish generating the report before giving up. Default is 60 minutes.
+The script also stops straight away if Intune reports that the export job failed.
+
+.PARAMETER IncludeROI
+A switch to calculate and display the ROI (estimated time and cost saving) and estimated subscription quotes. Default is $false.
+When not set, the script only reports which applications Patch My PC can patch, and skips the Intune device count lookup.
+All ROI_* parameters are ignored unless this switch is set.
 
 .PARAMETER ROI_AverageAppsPerYear
 The average number of updates per application per year, used in ROI calculation. Default is 8.
@@ -109,7 +141,8 @@ The average number of hours spent per application for packaging, testing, etc. D
 The average cost per hour of time spent on packaging or testing applications. Default is 100 USD.
 
 .PARAMETER ROI_Currency
-The currency used for the ROI calculation. Default is "USD".
+The currency label used for the ROI calculation. Default is "USD".
+This only changes the label; no conversion is done. If you change it, also pass ROI_AverageCostPerHour and the ROI_Quote* values in that currency.
 
 .PARAMETER ROI_SKU1
 The name of the first Patch My PC SKU used in ROI calculation. Default is "Enterprise Premium".
@@ -118,13 +151,13 @@ The name of the first Patch My PC SKU used in ROI calculation. Default is "Enter
 The name of the second Patch My PC SKU used in ROI calculation. Default is "Enterprise Plus".
 
 .PARAMETER ROI_Quote1
-The initial quote amount for the first SKU. Default is 3500.
+The minimum yearly starting price for the first SKU (covers up to 1,000 devices). Default is 5000.
 
 .PARAMETER ROI_Quote1_Device
 The quote per device for the first SKU. Default is 5.
 
 .PARAMETER ROI_Quote2
-The initial quote amount for the second SKU. Default is 2500.
+The minimum yearly starting price for the second SKU (covers up to 1,000 devices). Default is 3500.
 
 .PARAMETER ROI_Quote2_Device
 The quote per device for the second SKU. Default is 3.5.
@@ -148,6 +181,16 @@ This command runs the script using the current user's TEMP directory for saving 
 
 This command runs the script, saving the output as a JSON file in "C:\Reports" using the specified tenant ID, client ID, and certificate thumbprint for authentication.
 
+.EXAMPLE
+.\Get-PMPCFoundApps.ps1 -IncludeROI
+
+This command runs the script as in the first example and also shows the ROI calculation and estimated subscription quotes.
+
+.EXAMPLE
+.\Get-PMPCFoundApps.ps1 -IncludeROI -ROI_Currency GBP -ROI_AverageCostPerHour 60
+
+This command shows the ROI calculation using an hourly cost of 60 GBP. Pass the ROI_Quote* values in GBP too, as no currency conversion is done.
+
 #>
 [CmdletBinding()]
 param (
@@ -165,7 +208,7 @@ param (
     [string]$AuthFlow = 'Delegated',
     [ValidateSet('AppInvRawData', 'AppInvAggregate')]
     [string]$ReportingEndpointReportName = 'AppInvAggregate',
-    [string]$AppInvRawData_Filter = "Platform eq 'Windows'", # MS Document suggests filters are not supported for AppInvRawData but it works!
+    [string]$AppInvRawData_Filter = '', # MS Document suggests filters are not supported for AppInvRawData but it works! For example "Platform eq 'Windows'"
     [string[]]$AppInvRawData_SelectedProperties = @(
         "ApplicationKey",
         "ApplicationName",
@@ -194,6 +237,10 @@ param (
     [ValidatePattern('^https://.*')]
     [string]$XmlUrl = "https://api.patchmypc.com/downloads/xml/supportedproducts.xml",
     [switch]$UseExistingAppReportData = $false,
+    [switch]$IncludeROI = $false,
+    [switch]$NoPrompt = $false,
+    [ValidateRange(1, 1440)]
+    [int]$ReportTimeoutMinutes = 60,
     [ValidateRange(1, 300)]
     [int]$ROI_AverageAppsPerYear = 8,
     [ValidateRange(1, 24)]
@@ -207,11 +254,11 @@ param (
     [ValidateNotNullOrEmpty()]
     [string]$ROI_SKU2 = "Enterprise Plus",
     [ValidateRange(0, 100000)]
-    [int]$ROI_Quote1 = 3500,
+    [int]$ROI_Quote1 = 5000,
     [ValidateRange(0.01, 100)]
     [double]$ROI_Quote1_Device = 5,
     [ValidateRange(0, 100000)]
-    [int]$ROI_Quote2 = 2500,
+    [int]$ROI_Quote2 = 3500,
     [ValidateRange(0.01, 100)]
     [double]$ROI_Quote2_Device = 3.5,
     [string[]]$IgnorePrefixes = @(),
@@ -221,6 +268,17 @@ param (
 
 
 $VerbosePreference = "SilentlyContinue"
+
+# App-only sign-in is normally used for unattended runs, so never prompt in those flows
+if ($AuthFlow -ne 'Delegated') {
+    $NoPrompt = $true
+}
+
+# Warn if ROI values were passed without asking for the ROI calculation
+$boundROIParams = @($PSBoundParameters.Keys | Where-Object { $_ -like 'ROI_*' })
+if (-not $IncludeROI -and $boundROIParams.Count -gt 0) {
+    Write-Warning ("The following parameters are ignored because -IncludeROI was not specified: {0}" -f ($boundROIParams -join ', '))
+}
 
 function Get-CleanAppName {
     param(
@@ -295,24 +353,51 @@ Function Request-Report {
 
     $jobId = $response.id
     $pollingEndpoint = "https://graph.microsoft.com/$($EndpointVersion)/deviceManagement/reports/exportJobs('$($jobId)')"
-    $reportStatus = ""
+    $reportStatus = $null
+    $pollSeconds = 5
+    $maxStatusErrors = 5
+    $statusErrors = 0
     $timer = [System.Diagnostics.Stopwatch]::StartNew()
 
-    while ($reportStatus -ne "completed") {
+    # The export job status is one of: unknown, notStarted, inProgress, completed, failed
+    while ($true) {
         try {
-            $jobStatusResponse = Invoke-MgGraphRequest -Uri $pollingEndpoint -Method Get
+            $jobStatusResponse = Invoke-MgGraphRequest -Uri $pollingEndpoint -Method Get -ErrorAction Stop
             $reportStatus = $jobStatusResponse.status
-
-            # Display the elapsed time, overwriting the same line
-            $timeTaken = [TimeSpan]::FromSeconds($timer.Elapsed.TotalSeconds)
-            Write-Host -NoNewline ("`rWaiting for the reporting endpoint to reply with a completed status: {0:D2}:{1:D2}:{2:D2}" -f $timeTaken.Hours, $timeTaken.Minutes, $timeTaken.Seconds)
-
-            Start-Sleep -Seconds 1
+            $statusErrors = 0
         }
         catch {
-            Write-Error ("Failed to get the report status. Error: {0}" -f $_)
+
+            # A single failed status check (for example throttling) is retried. Give up after several in a row
+            $statusErrors++
+            if ($statusErrors -ge $maxStatusErrors) {
+                Write-Host ""
+                Write-Error ("Failed to get the report status {0} times in a row. Error: {1}" -f $statusErrors, $_)
+                exit
+            }
+        }
+
+        if ($reportStatus -eq 'completed') {
+            break
+        }
+
+        if ($reportStatus -eq 'failed') {
+            Write-Host ""
+            Write-Error ("Intune reported that the {0} export job '{1}' failed. Try again later. For large tenants, the AppInvAggregate report is much smaller." -f $reportName, $jobId)
             exit
         }
+
+        if ($timer.Elapsed.TotalMinutes -ge $ReportTimeoutMinutes) {
+            Write-Host ""
+            Write-Error ("The {0} export job '{1}' did not complete within {2} minutes (last status: '{3}'). Increase -ReportTimeoutMinutes or try again later." -f $reportName, $jobId, $ReportTimeoutMinutes, $reportStatus)
+            exit
+        }
+
+        # Display the status and elapsed time, overwriting the same line
+        $timeTaken = $timer.Elapsed
+        Write-Host -NoNewline ("`rWaiting for the report to complete (status: {0}): {1:D2}:{2:D2}:{3:D2}   " -f $reportStatus, [int][math]::Floor($timeTaken.TotalHours), $timeTaken.Minutes, $timeTaken.Seconds)
+
+        Start-Sleep -Seconds $pollSeconds
     }
 
     # Clear the progress line after completion
@@ -324,24 +409,28 @@ Function Request-Report {
 }
 
 function Get-IntuneDeviceCount {
+    param (
+        [ValidateSet('Windows', 'macOS')]
+        [string]$OperatingSystem = 'Windows'
+    )
 
     try {
 
-        # Define the API endpoint for managed devices with filter for Windows devices
-        $filter = "operatingSystem eq 'Windows'"
+        # Define the API endpoint for managed devices with a filter for the operating system
+        $filter = "operatingSystem eq '$OperatingSystem'"
         $uri = "https://graph.microsoft.com/$($EndpointVersion)/deviceManagement/managedDevices?`$filter=$filter&`$count=true"
 
         # Make the request using Invoke-MgGraphRequest
-        Write-Host "Retrieving the number of Windows devices enrolled in Intune as this report does not contain device information..." -ForegroundColor Cyan
+        Write-Host ("Retrieving the number of {0} devices enrolled in Intune as this report does not contain device information..." -f $OperatingSystem) -ForegroundColor Cyan
         $response = Invoke-MgGraphRequest -Method Get -Uri $uri
 
         # Extract the count from the response
-        $windowsDeviceCount = $response.'@odata.count'
+        $osDeviceCount = $response.'@odata.count'
 
         # Output the count
-        Write-Host "Number of Intune enrolled Windows devices: $windowsDeviceCount" -ForegroundColor Green
+        Write-Host ("Number of Intune enrolled {0} devices: {1}" -f $OperatingSystem, $osDeviceCount) -ForegroundColor Green
 
-        return $windowsDeviceCount
+        return $osDeviceCount
 
     }
     catch {
@@ -365,173 +454,235 @@ Function Remove-ZipFile {
     }
 }
 
-# Function to match applications with supported products and count incidents per product
+# Function to turn a SQL LIKE pattern from the SupportedProducts XML into a PowerShell wildcard pattern
+Function ConvertTo-LikePattern {
+    param (
+        [string]$SqlPattern
+    )
+
+    if ([string]::IsNullOrWhiteSpace($SqlPattern)) {
+        return $null
+    }
+
+    return $SqlPattern.Trim().Replace('%', '*').Replace('_', '?')
+}
+
+# Function to get a product's name without its installer and architecture details,
+# for example 'Google Chrome (MSI-x64)' becomes 'Google Chrome' and '7-Zip (x64) - EXE Install' becomes '7-Zip'
+Function Get-ProductFamilyName {
+    param (
+        [string]$ProductName
+    )
+
+    $familyName = $ProductName -replace '\s*\([^)]*\)', ''
+    $familyName = $familyName -replace '\s+-\s+(MSI|EXE|MSP|User|Machine)[^-]*$', ''
+
+    return ($familyName -replace '\s+', ' ').Trim()
+}
+
+# Function to import the report data from a CSV or JSON file
+Function Import-ReportData {
+    param (
+        [string]$Path,
+        [string]$Format
+    )
+
+    switch ($Format) {
+        'csv' {
+            return @(Import-Csv -Path $Path)
+        }
+        'json' {
+            $json = Get-Content -Path $Path -Raw | ConvertFrom-Json
+
+            # The export can be a plain array of rows, or an object holding the rows in 'values'
+            if ($null -ne $json -and $json.PSObject.Properties['values']) {
+                $rows = @($json.values)
+
+                # If the rows are arrays of values, use the schema to turn them into objects
+                if ($rows.Count -gt 0 -and $rows[0] -is [array] -and $json.PSObject.Properties['schema']) {
+                    $columns = @($json.schema | ForEach-Object { if ($_.PSObject.Properties['Column']) { $_.Column } else { [string]$_ } })
+                    $rows = foreach ($row in $rows) {
+                        $rowObject = [ordered]@{}
+                        for ($i = 0; $i -lt $columns.Count; $i++) {
+                            $rowObject[$columns[$i]] = $row[$i]
+                        }
+                        [pscustomobject]$rowObject
+                    }
+                }
+
+                return @($rows)
+            }
+
+            return @($json)
+        }
+    }
+}
+
+# Function to save results to a CSV or JSON file
+Function Save-Results {
+    param (
+        [array]$Data,
+        [string]$Path,
+        [string]$Format,
+        [string]$Description
+    )
+
+    $rows = @($Data | Where-Object { $null -ne $_ })
+
+    Write-Host ("Saving {0} to {1}: {2}" -f $Description, $Format.ToUpper(), $Path) -ForegroundColor Cyan
+
+    switch ($Format) {
+        'csv' {
+            if ($rows.Count -gt 0) {
+                $rows | Export-Csv -Path $Path -NoTypeInformation -Encoding UTF8
+            }
+            else {
+                Set-Content -Path $Path -Value '' -Encoding UTF8
+            }
+        }
+        'json' {
+            ConvertTo-Json -InputObject $rows -Depth 3 | Set-Content -Path $Path -Encoding UTF8
+        }
+    }
+}
+
+# Function to match applications with supported products
+# Each inventory row is matched once. Several supported products can share the same name pattern (for example the EXE, MSI
+# and per-user versions of an app) and inventory can't tell them apart, so the row is linked to all of them and counted once.
 Function Find-Applications {
     param (
         [array]$ApplicationData,
-        [hashtable]$supportedProductsHash
+        [array]$SupportedProducts
     )
 
-    $detailedMatchedApplications = @()  
-    $unmatchedApps = @()  
+    $matchedApplications = [System.Collections.Generic.List[object]]::new()
+    $unmatchedApplications = [System.Collections.Generic.List[object]]::new()
 
-    # Total number of applications for progress tracking
+    # Each distinct app name is tested against the catalog only once
+    $nameCache = @{}
+
     $totalApps = $ApplicationData.Count
+    $progressInterval = [math]::Max(1, [math]::Floor($totalApps / 100))
     $currentAppIndex = 0
 
     foreach ($app in $ApplicationData) {
 
-        # Increment the current app index
         $currentAppIndex++
-    
-        $appName = $app.ApplicationName
-        
-        # Are we testing for display name with spaces removed?
-        if ($IgnorePrefixes) {
-            $cleanAppName = Get-CleanAppName -AppName $appName -Prefixes $IgnorePrefixes
+
+        $appName = [string]$app.ApplicationName
+        $appVersion = [string]$app.ApplicationVersion
+        $deviceName = if ($app.PSObject.Properties['DeviceName']) { $app.DeviceName } else { $null }
+
+        # Platform of the app (Windows or MacOS). Reports without a Platform column are treated as Windows
+        $platform = if ($app.PSObject.Properties['Platform'] -and -not [string]::IsNullOrWhiteSpace($app.Platform)) { [string]$app.Platform } else { 'Windows' }
+        $isMacApp = $platform -like 'mac*'
+
+        # AppInvAggregate has one row per app version with a DeviceCount column. AppInvRawData has one row per device
+        $rowDeviceCount = 1
+        if ($app.PSObject.Properties['DeviceCount']) {
+            $parsedDeviceCount = 0
+            if ([int]::TryParse([string]$app.DeviceCount, [ref]$parsedDeviceCount)) {
+                $rowDeviceCount = $parsedDeviceCount
+            }
         }
-        else {
-            $cleanAppName = $appName
-        }
 
-        $appVersion = $app.ApplicationVersion
-        $isMatched = $false
-    
-        foreach ($pattern in $supportedProductsHash.Keys) {
-            foreach ($product in $supportedProductsHash[$pattern]) {
+        # Remove any prefixes we were asked to ignore
+        $cleanAppName = if ($IgnorePrefixes) { Get-CleanAppName -AppName $appName -Prefixes $IgnorePrefixes } else { $appName }
 
-                # If $DisplayNameHasNoSpaces is set, add an additional pattern check onspaces removed from pattern
-                $sqlSearchIncludePattern = if ($DisplayNameHasNoSpaces -and $product.SQLSearchIncludePattern) { 
-                    @($product.SQLSearchIncludePattern, $product.SQLSearchIncludePattern.Replace(" ", ""))
-                }
-                else { 
-                    @($product.SQLSearchIncludePattern) 
-                }
-                $sqlSearchExcludePattern = if ($DisplayNameHasNoSpaces -and $product.SQLSearchExcludePattern) { 
-                    @($product.SQLSearchExcludePattern, $product.SQLSearchExcludePattern.Replace(" ", ""))
-                }
-                else { 
-                    @($product.SQLSearchExcludePattern) 
-                }
-                $excludePattern = if ($DisplayNameHasNoSpaces -and $product.ExcludePattern) { 
-                    @($product.ExcludePattern, $product.ExcludePattern.Replace(" ", ""))
-                }
-                else { 
-                    @($product.ExcludePattern) 
-                }
-                $sqlSearchVersionIncludePattern = $product.SQLSearchVersionIncludePattern
+        # macOS apps are only tested against products Patch My PC also supports on macOS, so they are cached separately
+        $cacheKey = "{0}|{1}" -f $isMacApp, $cleanAppName
 
-                # Check if include pattern is null or empty
-                if ([string]::IsNullOrWhiteSpace($sqlSearchIncludePattern)) {
+        if (-not $nameCache.ContainsKey($cacheKey)) {
+
+            $nameMatches = [System.Collections.Generic.List[object]]::new()
+
+            foreach ($product in $SupportedProducts) {
+
+                if ($isMacApp -and -not $product.SupportsMacOS) {
                     continue
                 }
 
-                foreach ($pattern in $sqlSearchIncludePattern) {
-
-                    $likeIncludePattern = $pattern -replace '\*', '*' -replace '\%', '*'
-
-                    if ($cleanAppName -like $likeIncludePattern) {
-                        # Check exclusion patterns
-                        $sqlSearchExcludeMatch = -not [string]::IsNullOrWhiteSpace($sqlSearchExcludePattern) -and ($appName -like ($sqlSearchExcludePattern -replace '\*', '*' -replace '\%', '*'))
-                        $excludeMatch = -not [string]::IsNullOrWhiteSpace($excludePattern) -and ($appName -like ($excludePattern -replace '\*', '*' -replace '\%', '*'))
-
-                        # If the application name matches and is not excluded
-                        if (-not ($sqlSearchExcludeMatch -or $excludeMatch)) {
-
-                            # Track individual matches for CSV/JSON
-                            $matchedOnNamePattern = $likeIncludePattern
-                            $matchedOnVersionPattern = $null
-
-                            # Check SQLSearchVersionInclude only if it exists and after confirming name match
-                            if (-not [string]::IsNullOrWhiteSpace($sqlSearchVersionIncludePattern)) {
-
-                                # Replace wildcards in the version pattern
-                                $likeVersionPattern = $sqlSearchVersionIncludePattern -replace '\*', '*' -replace '\%', '*'
-                                
-                                # Perform version comparison
-                                if ($appVersion -like $likeVersionPattern) {
-                                    $matchedOnVersionPattern = $sqlSearchVersionIncludePattern
-                                }
-                            }
-
-                            $matchedAppDetail = [pscustomobject]@{
-                                DeviceName           = if ($app.PSObject.Properties['DeviceName']) { $app.DeviceName } else { $null }
-                                MatchedAppInvName    = $appName
-                                MatchedAppInvVersion = $appVersion
-                                MatchedPMPCProduct   = $product.Name
-                                MatchedPMPCProductId = $product.Id
-                                MatchedOnName        = $matchedOnNamePattern
-                                MatchedOnVersion     = $matchedOnVersionPattern
-                            }
-
-                            $detailedMatchedApplications += $matchedAppDetail
-                            $isMatched = $true
-                            break
-                        }
-                    }
-                
-                    if ($cleanAppName -like $likeIncludePattern) {
-
-                        # Check exclusion patterns
-                        $sqlSearchExcludeMatch = -not [string]::IsNullOrWhiteSpace($sqlSearchExcludePattern) -and ($appName -like ($sqlSearchExcludePattern -replace '\*', '*' -replace '\%', '*'))
-                        $excludeMatch = -not [string]::IsNullOrWhiteSpace($excludePattern) -and ($appName -like ($excludePattern -replace '\*', '*' -replace '\%', '*'))
-
-                        # If the application name matches and is not excluded
-                        if (-not ($sqlSearchExcludeMatch -or $excludeMatch)) {
-
-                            # Track individual matches for CSV/JSON
-                            $matchedOnNamePattern = $sqlSearchIncludePattern
-                            $matchedOnVersionPattern = $null
-
-                            # Check SQLSearchVersionInclude only if it exists and after confirming name match
-                            if (-not [string]::IsNullOrWhiteSpace($sqlSearchVersionIncludePattern)) {
-
-                                # Replace wildcards in the version pattern
-                                $likeVersionPattern = $sqlSearchVersionIncludePattern -replace '\*', '*' -replace '\%', '*'
-                            
-                                # Perform version comparison
-                                if ($appVersion -like $likeVersionPattern) {
-                                    $matchedOnVersionPattern = $sqlSearchVersionIncludePattern
-                                }
-                            }
-
-                            $matchedAppDetail = [pscustomobject]@{
-                                DeviceName           = if ($app.PSObject.Properties['DeviceName']) { $app.DeviceName } else { $null }
-                                MatchedAppInvName    = $appName
-                                MatchedAppInvVersion = $appVersion
-                                MatchedPMPCProduct   = $product.Name
-                                MatchedPMPCProductId = $product.Id
-                                MatchedOnName        = $matchedOnNamePattern
-                                MatchedOnVersion     = $matchedOnVersionPattern
-                            }
-
-                            $detailedMatchedApplications += $matchedAppDetail
-                            $isMatched = $true
-                        }
+                $isIncluded = $false
+                foreach ($includePattern in $product.IncludePatterns) {
+                    if ($includePattern.IsMatch($cleanAppName)) {
+                        $isIncluded = $true
+                        break
                     }
                 }
+
+                if (-not $isIncluded) {
+                    continue
+                }
+
+                $isExcluded = $false
+                foreach ($excludePattern in $product.ExcludePatterns) {
+                    if ($excludePattern.IsMatch($cleanAppName)) {
+                        $isExcluded = $true
+                        break
+                    }
+                }
+
+                if (-not $isExcluded) {
+                    $nameMatches.Add($product)
+                }
             }
+
+            $nameCache[$cacheKey] = $nameMatches.ToArray()
         }
 
-        # If no match is found, add the app to unmatched list
-        if (-not $isMatched) {
-            $unmatchedAppDetail = [pscustomobject]@{
-                DeviceName             = if ($app.PSObject.Properties['DeviceName']) { $app.DeviceName } else { $null }
-                UnmatchedAppInvName    = $appName
-                UnmatchedAppInvVersion = $appVersion
+        # Keep only the products whose version pattern (if they have one) fits this version
+        # The version patterns are for the Windows products, so they are not applied to macOS apps
+        $matchedProducts = @(foreach ($product in $nameCache[$cacheKey]) {
+                if ($isMacApp -or -not $product.VersionPattern -or $product.VersionPattern.IsMatch($appVersion)) {
+                    $product
+                }
+            })
+
+        if ($matchedProducts.Count -gt 0) {
+
+            if ($isMacApp) {
+
+                # The catalog's products are the Windows installers, so for macOS show the product name without installer details
+                $matchedProductName = (@($matchedProducts.FamilyName) | Select-Object -Unique) -join ' | '
+                $matchedProductId = $null
             }
-            $unmatchedApps += $unmatchedAppDetail
+            else {
+                $matchedProductName = @($matchedProducts.Name) -join ' | '
+                $matchedProductId = @($matchedProducts.Id) -join ' | '
+            }
+
+            $matchedApplications.Add([pscustomobject]@{
+                    Platform             = $platform
+                    DeviceName           = $deviceName
+                    DeviceCount          = $rowDeviceCount
+                    MatchedAppInvName    = $appName
+                    MatchedAppInvVersion = $appVersion
+                    MatchedPMPCProduct   = $matchedProductName
+                    MatchedPMPCProductId = $matchedProductId
+                    MatchedOnName        = (@($matchedProducts.IncludeText) | Sort-Object -Unique) -join ', '
+                    MatchedOnVersion     = if ($isMacApp) { $null } else { (@($matchedProducts.VersionText | Where-Object { $_ }) | Sort-Object -Unique) -join ', ' }
+                })
+        }
+        else {
+            $unmatchedApplications.Add([pscustomobject]@{
+                    Platform               = $platform
+                    DeviceName             = $deviceName
+                    DeviceCount            = $rowDeviceCount
+                    UnmatchedAppInvName    = $appName
+                    UnmatchedAppInvVersion = $appVersion
+                })
         }
 
-        # Calculate and display progress
-        $progressPercent = [math]::Round(($currentAppIndex / $totalApps) * 100)
-        Write-Host -NoNewLine ("Progress: {0}% (Processing app {1} of {2})" -f $progressPercent, $currentAppIndex, $totalApps) "`r" -ForegroundColor Yellow
-        [Console]::Out.Flush()
+        # Show progress every 1% rather than for every row, as writing to the console is slow
+        if (($currentAppIndex % $progressInterval -eq 0) -or ($currentAppIndex -eq $totalApps)) {
+            $progressPercent = [math]::Round(($currentAppIndex / $totalApps) * 100)
+            Write-Host -NoNewline ("`rProgress: {0}% (Processing app {1} of {2})" -f $progressPercent, $currentAppIndex, $totalApps) -ForegroundColor Yellow
+        }
     }
-    
-    Write-Host ("`r`nProcessing complete. Found {0} matched applications in {1}." -f $detailedMatchedApplications.Count, $ReportingEndpointReportName) -ForegroundColor Green
-    
-    return $detailedMatchedApplications, $unmatchedApps
+
+    Write-Host ("`r`nProcessing complete. Found {0} matched applications in {1}." -f $matchedApplications.Count, $ReportingEndpointReportName) -ForegroundColor Green
+
+    return $matchedApplications.ToArray(), $unmatchedApplications.ToArray()
 }
 
 # Function to calculate ROI based on matched applications
@@ -645,43 +796,38 @@ else {
     Write-Host ("Directory '{0}' already exists." -f $SavePath) -ForegroundColor Yellow
 }
 
-# Step 1: Check for existing inventory data generated today based on ReportingEndpointReportName
-Write-Host "Checking for existing inventory data file generated today..." -ForegroundColor Cyan
+# Step 1: Get the application inventory data, reusing an existing report if asked to
+Write-Host "Checking for an existing inventory data file..." -ForegroundColor Cyan
 
-# Determine the search pattern based on the ReportingEndpointReportName
+# The report file extracted from Intune is named after the report, for example AppInvAggregate_<guid>.csv
 $searchPattern = "${ReportingEndpointReportName}_*.$FormatChoice"
-$existingDataFile = Get-ChildItem -Path $SavePath -Filter $searchPattern | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+$existingDataFile = Get-ChildItem -Path $SavePath -Filter $searchPattern -File | Sort-Object LastWriteTime -Descending | Select-Object -First 1
 
 $reuseExistingData = $false
 
-if ($UseExistingAppReportData -and $existingDataFile) {
-    $reuseExistingData = $true
+if ($existingDataFile) {
+    if ($UseExistingAppReportData) {
+        $reuseExistingData = $true
+    }
+    elseif (-not $NoPrompt) {
+        $reuseChoice = Read-Host (
+            "The {0} inventory data file '{1}' was created on {2}. Reuse it? (y/n)" -f `
+                $ReportingEndpointReportName, `
+                $existingDataFile.Name, `
+                $existingDataFile.LastWriteTime.ToString("yyyy-MM-dd HH:mm")
+        )
+        $reuseExistingData = ($reuseChoice -eq 'y')
+    }
 }
-elseif (-not $UseExistingAppReportData -and $existingDataFile) {
-    $fileInfo = Get-Item $existingDataFile.FullName
-    $reuseChoice = Read-Host (
-        "The {0} inventory data file '{1}' was created on {2}. Reuse it? (y/n)" -f `
-            $ReportingEndpointReportName, `
-            $existingDataFile.Name, `
-            $fileInfo.CreationTime.ToString("yyyy-MM-dd HH:mm")
-    )
-    $reuseExistingData = ($reuseChoice -eq 'y')
+elseif ($UseExistingAppReportData) {
+    Write-Host ("No existing {0} inventory data file found in '{1}'. A new report will be requested." -f $ReportingEndpointReportName, $SavePath) -ForegroundColor Yellow
 }
 
 if ($reuseExistingData) {
     Write-Host ("Reusing existing inventory data from '{0}'." -f $existingDataFile.FullName) -ForegroundColor Green
-    switch ($FormatChoice) {
-        'csv' {
-            $appReportData = Import-Csv -Path $existingDataFile.FullName
-        }
-        'json' {
-            $appReportData = (Get-Content -Path $existingDataFile.FullName | ConvertFrom-Json).values
-        }
-    } 
+    $dataFilePath = $existingDataFile.FullName
 }
-
-# Do we need to connect to Graph to get any data?
-if (-not $reuseExistingData) {
+else {
 
     # Prepare the report request and endpoint and connect to Graph
     Write-Host "Connecting to Graph..." -ForegroundColor Cyan
@@ -774,249 +920,212 @@ if (-not $reuseExistingData) {
             exit
         }
     }
-    if (-not $reuseExistingData) {
 
-        $reportEndpoint = "https://graph.microsoft.com/$($EndpointVersion)/deviceManagement/reports/exportJobs"
-        $downloadUri = Request-Report -reportEndpoint $reportEndpoint -reportName $ReportingEndpointReportName -formatChoice $FormatChoice -filter $filter -selectedProperties $selectedProperties
+    $reportEndpoint = "https://graph.microsoft.com/$($EndpointVersion)/deviceManagement/reports/exportJobs"
+    $downloadUri = Request-Report -reportEndpoint $reportEndpoint -reportName $ReportingEndpointReportName -formatChoice $FormatChoice -filter $filter -selectedProperties $selectedProperties
 
-        # Define the path for the zip file to be saved
-        Write-Host "Downloading the report zip file..." -ForegroundColor Cyan
-        $tempPath = [System.IO.Path]::Combine($SavePath, "$([guid]::NewGuid()).zip")
+    # Define the path for the zip file to be saved
+    Write-Host "Downloading the report zip file..." -ForegroundColor Cyan
+    $tempPath = [System.IO.Path]::Combine($SavePath, "$([guid]::NewGuid()).zip")
 
-        try {
-            Invoke-WebRequest -Uri $downloadUri -OutFile $tempPath
-        }
-        catch {
-            Write-Error ("Failed to download the report {0}. Error: {1}" -f $ReportingEndpointReportName, $_)
-            exit
-        }
-
-        # Extract the zip file contents
-        Write-Host "Extracting the zip file..." -ForegroundColor Cyan
-        try {
-            Expand-Archive -Path $tempPath -DestinationPath $SavePath -Force
-        }
-        catch {
-            Write-Error ("Failed to extract the zip file {0}. Error: {1}" -f $tempPath, $_)
-            exit
-        }
+    try {
+        Invoke-WebRequest -Uri $downloadUri -OutFile $tempPath -UseBasicParsing -ErrorAction Stop
     }
-}
+    catch {
+        Write-Error ("Failed to download the report {0}. Error: {1}" -f $ReportingEndpointReportName, $_)
+        exit
+    }
 
-# Import the correct file (CSV or JSON) based on the $FormatChoice
-Write-Host "Importing data from the extracted report..." -ForegroundColor Cyan
-if (-not $reuseExistingData) {
+    # Extract into an empty folder so we pick up exactly the file from this report
+    Write-Host "Extracting the zip file..." -ForegroundColor Cyan
+    $extractPath = Join-Path -Path $SavePath -ChildPath ([guid]::NewGuid().ToString())
 
-    # Get the newest extracted CSV or JSON file
-    $newestFile = Get-ChildItem -Path $SavePath -Filter "*.$FormatChoice" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    try {
+        Expand-Archive -Path $tempPath -DestinationPath $extractPath -Force -ErrorAction Stop
+    }
+    catch {
+        Write-Error ("Failed to extract the zip file {0}. Error: {1}" -f $tempPath, $_)
+        exit
+    }
 
-    if ($null -eq $newestFile) {
+    $extractedFile = Get-ChildItem -Path $extractPath -Filter "*.$FormatChoice" -File -Recurse | Select-Object -First 1
+
+    if ($null -eq $extractedFile) {
         Write-Error ("No {0} file found in the extracted files." -f $FormatChoice)
         exit
     }
 
-    Write-Host ("Importing {0} data from: {1}" -f $FormatChoice, $newestFile.FullName) -ForegroundColor Cyan
-
-    switch ($FormatChoice) {
-        'csv' {
-            try {
-                $appReportData = Import-Csv -Path $newestFile.FullName
-                Start-Sleep -Seconds 3
-                Write-Host ("Imported {0} applications from CSV" -f $appReportData.Count) -ForegroundColor Yellow
-            }
-            catch {
-                Write-Error ("Failed to import the CSV file. Error: {0}" -f $_)
-                exit
-            }
-        }
-        'json' {
-            try {
-                $appReportData = Get-Content -Path $newestFile.FullName | ConvertFrom-Json
-                Start-Sleep -Seconds 3
-                Write-Host ("Imported {0} applications from JSON" -f $appReportData.Count) -ForegroundColor Yellow
-            }
-            catch {
-                Write-Error ("Failed to import the JSON file. Error: {0}" -f $_)
-                exit
-            }
-        }
-    }
+    # Move the report into the save path and stamp it with the current time, so the newest report is offered for reuse next time
+    $dataFilePath = Join-Path -Path $SavePath -ChildPath $extractedFile.Name
+    Move-Item -Path $extractedFile.FullName -Destination $dataFilePath -Force
+    (Get-Item -Path $dataFilePath).LastWriteTime = Get-Date
+    Remove-Item -Path $extractPath -Recurse -Force -ErrorAction SilentlyContinue
 
     # Call the Remove-ZipFile function to handle deletion of the zip file
     Remove-ZipFile -ZipFilePath $tempPath
 }
-else {
 
-    # Reuse the existing app inventory data logic remains the same
-    switch ($FormatChoice) {
-        'csv' {
-            try {
-                Write-Host "Importing existing CSV file into variable..." -ForegroundColor Cyan
-                $appReportData = Import-Csv -Path $existingDataFile.FullName
-            }
-            catch {
-                Write-Error ("Failed to import the CSV file. Error: {0}" -f $_)
-                exit
-            }
-        }
-        'json' {
-            try {
-                Write-Host "Importing existing JSON file into variable..." -ForegroundColor Cyan
-                $appReportData = (Get-Content -Path $existingDataFile.FullName | ConvertFrom-Json).values
-            }
-            catch {
-                Write-Error ("Failed to import the JSON file. Error: {0}" -f $_)
-                exit
-            }
-        }
-    } 
+# Import the report data (CSV or JSON) based on the $FormatChoice
+Write-Host ("Importing {0} data from: {1}" -f $FormatChoice, $dataFilePath) -ForegroundColor Cyan
+
+try {
+    $appReportData = @(Import-ReportData -Path $dataFilePath -Format $FormatChoice)
+    Write-Host ("Imported {0} applications from {1}" -f $appReportData.Count, $FormatChoice.ToUpper()) -ForegroundColor Yellow
+}
+catch {
+    Write-Error ("Failed to import the {0} file. Error: {1}" -f $FormatChoice, $_)
+    exit
 }
 
-# Get the Intune device count if the report is AppInvAggregate
-if ($ReportingEndpointReportName -eq 'AppInvAggregate') {
+# Get the Intune device count if the report is AppInvAggregate (only needed for the ROI calculation)
+if ($IncludeROI -and $ReportingEndpointReportName -eq 'AppInvAggregate') {
 
-    # Call the function to get the Intune Windows device count
-    $deviceCount = Get-IntuneDeviceCount
+    # Call the function to get the Intune Windows and macOS device counts
+    $deviceCount = [int](Get-IntuneDeviceCount -OperatingSystem 'Windows') + [int](Get-IntuneDeviceCount -OperatingSystem 'macOS')
 }
 
 # Step 2: Get XML content (download)
 Write-Host "Getting Patch My PC SupportedProducts XML..." -ForegroundColor Cyan
 $xmlContent = Get-Xml -Url $XmlUrl
 
-if (-not $xmlContent) { 
+if (-not $xmlContent) {
     Write-Error "Failed to get XML content."
-    exit 
+    exit
 }
 
-# Step 3: Preprocess supported products and store them in a hashtable for fast lookup
-Write-Host "Preprocessing supported products from XML into hashtable..." -ForegroundColor Cyan
-$supportedProductsHash = @{}
+# Step 3: Preprocess supported products, building the wildcard patterns once rather than for every app
+Write-Host "Preprocessing supported products from XML..." -ForegroundColor Cyan
+$wildcardOptions = [System.Management.Automation.WildcardOptions]::IgnoreCase
+$supportedProducts = [System.Collections.Generic.List[object]]::new()
 
 foreach ($vendor in $xmlContent.SupportedProducts.Vendor) {
     foreach ($product in $vendor.Product) {
 
-        # Check if the ProductSplit node exists
+        # Skip products that are split into other products
         if ($product.ProductSplit) {
             continue
         }
 
-        # Create a custom object for each product
-        $productObject = [PSCustomObject]@{
-            Name                           = $product.Name
-            Id                             = $product.Id
-            
-            # Store include patterns
-            SQLSearchIncludePattern        = if ($product.SQLSearchInclude) { 
-                $product.SQLSearchInclude.Replace('%', '*').Replace('_', '?') 
-            }
-            else { 
-                $null 
-            }
-            
-            # Store exclude patterns
-            SQLSearchExcludePattern        = if ($product.SQLSearchExclude) { 
-                $product.SQLSearchExclude.Replace('%', '*').Replace('_', '?')
-            }
-            else { 
-                $null 
-            }
+        $includeText = ConvertTo-LikePattern -SqlPattern $product.SQLSearchInclude
 
-            # Store version include pattern for later checks
-            SQLSearchVersionIncludePattern = if ($product.SQLSearchVersionInclude) { 
-                $product.SQLSearchVersionInclude.Replace('%', '*').Replace('_', '?') 
-                
-            }
-            else { 
-                $null 
-            }
-
-            # Store exclude node pattern for later checks
-            ExcludePattern                 = if ($product.Exclude) { 
-                $product.Exclude.Replace('%', '*').Replace('_', '?')
-            }
-            else { 
-                $null 
-            }
+        # Products without an include pattern can't be matched against inventory
+        if (-not $includeText) {
+            continue
         }
 
-        # Use the SQLSearchInclude as the key for quick lookups
-        if ($product.SQLSearchInclude -and -not [string]::IsNullOrWhiteSpace($product.SQLSearchInclude)) {
-            $includePattern = $product.SQLSearchInclude.Trim()
-            if (-not $supportedProductsHash.ContainsKey($includePattern)) {
-                $supportedProductsHash[$includePattern] = @()
-            }
-            $supportedProductsHash[$includePattern] += $productObject
+        $includeTexts = @($includeText)
+        $excludeTexts = @(
+            @(
+                (ConvertTo-LikePattern -SqlPattern $product.SQLSearchExclude),
+                (ConvertTo-LikePattern -SqlPattern $product.Exclude)
+            ) | Where-Object { $_ }
+        )
+
+        # If display names in inventory have no spaces, also test the patterns with the spaces removed
+        if ($DisplayNameHasNoSpaces) {
+            $includeTexts = @(@($includeTexts) + @($includeTexts | ForEach-Object { $_.Replace(' ', '') }) | Select-Object -Unique)
+            $excludeTexts = @(@($excludeTexts) + @($excludeTexts | ForEach-Object { $_.Replace(' ', '') }) | Select-Object -Unique)
         }
-        else {
-            # Write-Host ("    Skipping product '{0}' due to empty SQLSearchInclude." -f $product.Name) -ForegroundColor Yellow
-        }
+
+        $versionText = ConvertTo-LikePattern -SqlPattern $product.SQLSearchVersionInclude
+
+        $supportedProducts.Add([pscustomobject]@{
+                Name            = $product.Name
+                Id              = $product.Id
+                SupportsMacOS   = ($null -ne $product.SelectSingleNode('MacOSApp'))
+                FamilyName      = Get-ProductFamilyName -ProductName $product.Name
+                IncludeText     = $includeText
+                IncludePatterns = @($includeTexts | ForEach-Object { [System.Management.Automation.WildcardPattern]::new($_, $wildcardOptions) })
+                ExcludePatterns = @($excludeTexts | ForEach-Object { [System.Management.Automation.WildcardPattern]::new($_, $wildcardOptions) })
+                VersionText     = $versionText
+                VersionPattern  = if ($versionText) { [System.Management.Automation.WildcardPattern]::new($versionText, $wildcardOptions) } else { $null }
+            })
     }
 }
 
 # Output the number of supported products
-$supportedProductCount = $supportedProductsHash.Values.Name | Measure-Object | Select-Object -ExpandProperty Count
-Write-Host ("Extracted {0} supported products from XML" -f $supportedProductCount) -ForegroundColor Cyan
+Write-Host ("Extracted {0} supported products from XML" -f $supportedProducts.Count) -ForegroundColor Cyan
 
-# Step 4: Matching applications with progress tracking outside the function
+# Step 4: Match the applications against the supported products
 $totalApps = $appReportData.Count
 Write-Host ("Checking {0} applications against supported products..." -f $totalApps)
 
-# Set App Index to 0 outside of Function for progress tracking
-$currentAppIndex = 0
+# Check if DeviceName exists in the report data (AppInvRawData)
+$hasDeviceName = ($totalApps -gt 0) -and ($null -ne $appReportData[0].PSObject.Properties['DeviceName'])
+
+# Count the unique devices in the whole report before filtering, for the ROI calculation
+$reportDeviceCount = 0
+if ($IncludeROI -and $hasDeviceName) {
+    $reportDevices = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($row in $appReportData) {
+        if (-not [string]::IsNullOrWhiteSpace($row.DeviceName)) {
+            [void]$reportDevices.Add($row.DeviceName)
+        }
+    }
+    $reportDeviceCount = $reportDevices.Count
+}
 
 # Sanitise the raw data and remove apps to ignore
 Write-Host "Filtering apps and excluding the following patterns from the collected results:" -ForegroundColor Cyan
 $AppNameExclusions | ForEach-Object { Write-Host " - $_" -ForegroundColor Cyan }
 
 # Apply the filter to exclude matching app names
-$appReportData = $appReportData | Where-Object {
-    # Check if the ApplicationName matches any of the exclusion patterns
-    $excludeMatch = $false
-    foreach ($pattern in $AppNameExclusions) {
-        if ($_.ApplicationName -like $pattern) {
-            $excludeMatch = $true
-            break  # Exit the loop if a match is found
+$appReportData = @($appReportData | Where-Object {
+
+        # Check if the ApplicationName matches any of the exclusion patterns
+        $excludeMatch = $false
+        foreach ($pattern in $AppNameExclusions) {
+            if ($_.ApplicationName -like $pattern) {
+                $excludeMatch = $true
+                break  # Exit the loop if a match is found
+            }
         }
-    }
-    -not $excludeMatch  # Only include apps that do not match any exclusion patterns
-}
+        -not $excludeMatch  # Only include apps that do not match any exclusion patterns
+    })
 
 # Get the total number of apps after filtering
 $totalAppsToMatch = $appReportData.Count
 Write-Host "Total applications to test after filtering: $totalAppsToMatch" -ForegroundColor Green
 
 # Call the Find-Applications function and capture the results for all apps in one go
-$result = Find-Applications -ApplicationData $appReportData -supportedProductsHash $supportedProductsHash -totalApps $totalAppsToMatch
-
-# Store the results returned by the function
-$matchedApps = $result[0]
-$unmatchedApps = $result[1]
-
-# Create a unique list of unmatched app names
-$uniqueUnmatchedAppNames = $unmatchedApps | Select-Object -ExpandProperty UnmatchedAppInvName -Unique
-
-# Convert the unique unmatched app names into custom objects for export
-$uniqueUnmatchedAppNameObjects = $uniqueUnmatchedAppNames | ForEach-Object { [PSCustomObject]@{UnmatchedAppInvName = $_ } }
-
-# After processing all applications
-$totalSkippedStoreApps = $totalApps - $totalAppsToMatch  # Calculate total skipped applications
+$matchedApps, $unmatchedApps = Find-Applications -ApplicationData $appReportData -SupportedProducts $supportedProducts.ToArray()
+$matchedApps = @($matchedApps)
+$unmatchedApps = @($unmatchedApps)
 
 # Display the totals
-Write-Host ("Total skipped applications (Store Apps & Non-Windows Apps): {0}" -f $totalSkippedStoreApps) -ForegroundColor Yellow
+$totalSkippedApps = $totalApps - $totalAppsToMatch
+Write-Host ("Total skipped applications (matched the exclusion patterns above): {0}" -f $totalSkippedApps) -ForegroundColor Yellow
 
-# Group matched applications by MatchedPMPCProduct to calculate Total Instances
-$instanceCount = $matchedApps | Group-Object MatchedPMPCProduct | ForEach-Object {
-    [pscustomobject]@{
-        MatchedPMPCProduct    = $_.Name
-        TotalInstances        = $_.Count
-        MatchedPMPCProductId  = $_.Group[0].MatchedPMPCProductId
-        MatchedAppInvNames    = ($_.Group | Select-Object -ExpandProperty MatchedAppInvName | Sort-Object -Unique) -join ", "
-        MatchedAppInvVersions = ($_.Group | Select-Object -ExpandProperty MatchedAppInvVersion | Sort-Object -Unique) -join ", "
-        MatchedOnName         = ($_.Group | Select-Object -ExpandProperty MatchedOnName | Sort-Object -Unique) -join ", "
-        TotalVersionCount     = ($_.Group | Select-Object -ExpandProperty MatchedAppInvVersion | Sort-Object -Unique).Count
-        MatchedOnVersion      = ($_.Group | Select-Object -ExpandProperty MatchedOnVersion | Sort-Object -Unique) -join ", "
+# Function to count the devices in a group of report rows
+# AppInvRawData has a row per device, so count the unique device names. AppInvAggregate has a DeviceCount per app version, so add them up
+Function Get-GroupDeviceCount {
+    param (
+        [array]$Rows
+    )
+
+    if ($hasDeviceName) {
+        return @($Rows | ForEach-Object { $_.DeviceName } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Sort-Object -Unique).Count
     }
+
+    return [int](($Rows | Measure-Object -Property DeviceCount -Sum).Sum)
 }
+
+# Group matched applications by platform and product to calculate the totals
+# Wrapped in @() so .Count is correct in Windows PowerShell 5.1 when only one product matches
+$instanceCount = @($matchedApps | Group-Object -Property Platform, MatchedPMPCProduct | ForEach-Object {
+        [pscustomobject]@{
+            Platform              = $_.Group[0].Platform
+            MatchedPMPCProduct    = $_.Group[0].MatchedPMPCProduct
+            TotalDevices          = Get-GroupDeviceCount -Rows $_.Group
+            TotalInstances        = $_.Count
+            MatchedPMPCProductId  = $_.Group[0].MatchedPMPCProductId
+            MatchedAppInvNames    = ($_.Group | Select-Object -ExpandProperty MatchedAppInvName | Sort-Object -Unique) -join ", "
+            MatchedAppInvVersions = ($_.Group | Select-Object -ExpandProperty MatchedAppInvVersion | Sort-Object -Unique) -join ", "
+            MatchedOnName         = ($_.Group | Select-Object -ExpandProperty MatchedOnName | Sort-Object -Unique) -join ", "
+            TotalVersionCount     = @($_.Group | Select-Object -ExpandProperty MatchedAppInvVersion | Sort-Object -Unique).Count
+            MatchedOnVersion      = ($_.Group | Select-Object -ExpandProperty MatchedOnVersion | Where-Object { $_ } | Sort-Object -Unique) -join ", "
+        }
+    })
 
 # Display the table with the required columns in the desired order
 if ($instanceCount.Count -gt 0) {
@@ -1026,8 +1135,9 @@ if ($instanceCount.Count -gt 0) {
 
         # Detailed output with all matching columns
         $instanceCount | Format-Table -AutoSize -Property `
-            MatchedPMPCProduct,
-        @{Name = 'TotalInstances'; Expression = { [string]$_.TotalInstances } },
+            Platform,
+        MatchedPMPCProduct,
+        @{Name = 'TotalDevices'; Expression = { [string]$_.TotalDevices } },
         @{Name = 'MatchedOnName'; Expression = { $_.MatchedOnName } },
         @{Name = 'MatchedOnVersion'; Expression = { $_.MatchedOnVersion } },
         @{Name = 'MatchedAppInvNames'; Expression = { $_.MatchedAppInvNames } },
@@ -1037,53 +1147,56 @@ if ($instanceCount.Count -gt 0) {
     else {
         # Default summary output
         $instanceCount | Format-Table -AutoSize -Property `
-            MatchedPMPCProduct,
-        @{Name = 'TotalInstances'; Expression = { [string]$_.TotalInstances } }
+            Platform,
+        MatchedPMPCProduct,
+        @{Name = 'TotalDevices'; Expression = { [string]$_.TotalDevices } },
+        @{Name = 'TotalVersions'; Expression = { [string]$_.TotalVersionCount } }
     }
 }
 
-# Step 5: Calculate ROI
-# Check if DeviceName data is available
-if ($matchedApps | Where-Object { -not [string]::IsNullOrWhiteSpace($_.DeviceName) }) {
-
-    # Calculate the total number of unique devices
-    $uniqueDevices = $matchedApps | Select-Object -ExpandProperty DeviceName -Unique
-    $deviceCount = $uniqueDevices.Count
+# Step 5: Calculate ROI (only when -IncludeROI is specified)
+if ($instanceCount.Count -eq 0) {
+    Write-Host "No PMPC matched applications found in the report - this very rarely happens!" -ForegroundColor Yellow
+}
+elseif (-not $IncludeROI) {
+    Write-Host "Run the script with -IncludeROI to see the estimated time and cost saving." -ForegroundColor Cyan
 }
 else {
 
-    # Check if the device count is available, typically this should be available for AppInvAggregate when we called Get-InTuneDeviceCount
-    if (-not $deviceCount) { $deviceCount = 0 }
-}
+    # Use the unique devices in the whole report if it has device names (AppInvRawData)
+    if ($reportDeviceCount -gt 0) {
+        $deviceCount = $reportDeviceCount
+    }
+    else {
 
-# Display the ROI calculation
-$roiResults = Measure-ROI -TotalMatchedApps $instanceCount.Count `
-    -ROI_AverageAppsPerYear $ROI_AverageAppsPerYear `
-    -ROI_AverageHoursPerApp $ROI_AverageHoursPerApp `
-    -ROI_AverageCostPerHour $ROI_AverageCostPerHour `
-    -ROI_Currency $ROI_Currency `
-    -ROI_SKU1 $ROI_SKU1 `
-    -ROI_SKU2 $ROI_SKU2 `
-    -ROI_Quote1 $ROI_Quote1 `
-    -ROI_Quote1_Device $ROI_Quote1_Device `
-    -ROI_Quote2 $ROI_Quote2 `
-    -ROI_Quote2_Device $ROI_Quote2_Device `
-    -DeviceCount $deviceCount
+        # Check if the device count is available, typically this should be available for AppInvAggregate when we called Get-InTuneDeviceCount
+        if (-not $deviceCount) { $deviceCount = 0 }
+    }
 
-Write-Host "ROI Calculation:" -ForegroundColor Green
-if ($instanceCount.Count -gt 0) {
+    # Display the ROI calculation
+    $roiResults = Measure-ROI -TotalMatchedApps $instanceCount.Count `
+        -ROI_AverageAppsPerYear $ROI_AverageAppsPerYear `
+        -ROI_AverageHoursPerApp $ROI_AverageHoursPerApp `
+        -ROI_AverageCostPerHour $ROI_AverageCostPerHour `
+        -ROI_Currency $ROI_Currency `
+        -ROI_SKU1 $ROI_SKU1 `
+        -ROI_SKU2 $ROI_SKU2 `
+        -ROI_Quote1 $ROI_Quote1 `
+        -ROI_Quote1_Device $ROI_Quote1_Device `
+        -ROI_Quote2 $ROI_Quote2 `
+        -ROI_Quote2_Device $ROI_Quote2_Device `
+        -DeviceCount $deviceCount
+
+    Write-Host "ROI Calculation:" -ForegroundColor Green
     Write-Host ("We found {0} apps in the {1} report that PMPC can patch!" -f $instanceCount.Count, $ReportingEndpointReportName) -ForegroundColor Green
 
     Write-Host "Calculation is based on the following assumptions:" -ForegroundColor Yellow
     Write-Host ("  - Average number of updates per application per year: {0}" -f $ROI_AverageAppsPerYear) -ForegroundColor Yellow
     Write-Host ("  - Average number of hours to research, package and test each application: {0}" -f $ROI_AverageHoursPerApp) -ForegroundColor Yellow
     Write-Host ("  - Average human cost per hour to package a single application: {0} {1}" -f $ROI_AverageCostPerHour, $ROI_Currency) -ForegroundColor Yellow
+    Write-Host ("  - Number of devices in your environment: {0}" -f $deviceCount) -ForegroundColor Yellow
 
-    if ($deviceCount -ne 0) {
-        Write-Host ("  - Number of devices in your environment: {0}" -f $deviceCount) -ForegroundColor Yellow
-    }
-    else {
-        Write-Host ("  - Number of devices in your environment: {0}" -f $deviceCount) -ForegroundColor Yellow
+    if ($deviceCount -eq 0) {
         Write-Host "    * No device data was found in the report to calculate cost based on your device count." -ForegroundColor Yellow
     }
 
@@ -1093,124 +1206,65 @@ if ($instanceCount.Count -gt 0) {
         Write-Host 'Please note: Estimated quotes do not reflect the multiple discounts we offer for partners, non-profits and multi-year purchases.' -ForegroundColor Yellow
     }
     Write-Host "You can request an accurate quote from our team at https://patchmypc.com/request-quote" -ForegroundColor Green
-    Write-Host "Feature comaprisons for our different SKU's can be found at https://patchmypc.com/request-quote#feature-comparison" -ForegroundColor Green
-}
-else {
-    Write-Host "No PMPC matched applications found in the report - this very rarely happens!" -ForegroundColor Yellow
+    Write-Host "Feature comparisons for our different SKUs can be found at https://patchmypc.com/request-quote#feature-comparison" -ForegroundColor Green
 }
 
 # Step 6: Save the matched and unmatched applications
+Write-Host ""
 $matchedOutputFile = Join-Path -Path $SavePath -ChildPath ("MatchedApps.$FormatChoice")
 $unmatchedOutputRawFile = Join-Path -Path $SavePath -ChildPath ("UnmatchedApps.$FormatChoice")
 $unmatchedOutputFile = Join-Path -Path $SavePath -ChildPath ("UnSupportedApps.$FormatChoice")
 $supportedAppsOutputFile = Join-Path -Path $SavePath -ChildPath ("SupportedApps.$FormatChoice")
 
-# Check if DeviceName exists in the report data
-$hasDeviceName = $appReportData | Get-Member -Name DeviceName -ErrorAction SilentlyContinue
+# Include DeviceName if the report has device names (AppInvRawData), otherwise the DeviceCount for each app version (AppInvAggregate)
+$deviceColumn = if ($hasDeviceName) { 'DeviceName' } else { 'DeviceCount' }
+$matchedColumns = @('Platform', $deviceColumn, 'MatchedAppInvName', 'MatchedAppInvVersion', 'MatchedPMPCProduct', 'MatchedPMPCProductId')
+$unmatchedColumns = @('Platform', $deviceColumn, 'UnmatchedAppInvName', 'UnmatchedAppInvVersion')
 
-switch ($FormatChoice) {
-    'csv' {
-        Write-Host ("`nSaving matched results to CSV: {0}" -f $matchedOutputFile) -ForegroundColor Cyan
-        
-        # Conditional selection of columns based on DeviceName existence
-        if ($hasDeviceName) {
-            $matchedApps | Select-Object DeviceName, MatchedAppInvName, MatchedAppInvVersion, MatchedPMPCProduct, MatchedPMPCProductId | Export-Csv -Path $matchedOutputFile -NoTypeInformation
+# Group unmatched apps by platform and name, and count the devices
+$unsupportedAppsData = @($unmatchedApps | Group-Object -Property Platform, UnmatchedAppInvName | ForEach-Object {
+        [PSCustomObject]@{
+            Platform               = $_.Group[0].Platform
+            UnmatchedAppInvName    = $_.Group[0].UnmatchedAppInvName
+            UnmatchedAppInvVersion = ($_.Group | Select-Object -ExpandProperty UnmatchedAppInvVersion | Sort-Object -Unique) -join ", "
+            TotalDevices           = Get-GroupDeviceCount -Rows $_.Group
+            TotalInstances         = $_.Count
         }
-        else {
-            $matchedApps | Select-Object MatchedAppInvName, MatchedAppInvVersion, MatchedPMPCProduct, MatchedPMPCProductId | Export-Csv -Path $matchedOutputFile -NoTypeInformation
-        }
-        
-        Write-Host ("Saving unmatched results to CSV: {0}" -f $unmatchedOutputRawFile) -ForegroundColor Cyan
-        if ($hasDeviceName) {
-            $unmatchedApps | Select-Object DeviceName, UnmatchedAppInvName, UnmatchedAppInvVersion | Export-Csv -Path $unmatchedOutputRawFile -NoTypeInformation
-        }
-        else {
-            $unmatchedApps | Select-Object UnmatchedAppInvName, UnmatchedAppInvVersion | Export-Csv -Path $unmatchedOutputRawFile -NoTypeInformation
-        }
-        
-        Write-Host ("Saving unsupported app results to CSV: {0}" -f $unmatchedOutputFile) -ForegroundColor Cyan
-        
-        # Group by UnmatchedAppName and count instances for TotalInstances
-        $uniqueUnmatchedAppNameObjects = $unmatchedApps | Group-Object -Property UnmatchedAppInvName | ForEach-Object {
-            [PSCustomObject]@{
-                UnmatchedAppInvName    = $_.Name
-                UnmatchedAppInvVersion = ($_.Group | Select-Object -ExpandProperty UnmatchedAppInvVersion | Sort-Object -Unique) -join ", "
-                TotalInstances         = $_.Count
-            }
-        }
+    })
 
-        $uniqueUnmatchedAppNameObjects | Export-Csv -Path $unmatchedOutputFile -NoTypeInformation
-
-        # Create supported apps data and export to CSV
-        $supportedAppsData = $instanceCount | ForEach-Object {
-            [PSCustomObject]@{
-                MatchedAppInvName     = $_.MatchedAppInvNames
-                MatchedAppInvVersions = $_.MatchedAppInvVersions
-                TotalInstances        = $_.TotalInstances
-                MatchedPMPCProduct    = $_.MatchedPMPCProduct
-                MatchedPMPCProductId  = $_.MatchedPMPCProductId
-            }
+# One row per matched product and platform
+$supportedAppsData = @($instanceCount | ForEach-Object {
+        [PSCustomObject]@{
+            Platform              = $_.Platform
+            MatchedAppInvName     = $_.MatchedAppInvNames
+            MatchedAppInvVersions = $_.MatchedAppInvVersions
+            TotalDevices          = $_.TotalDevices
+            TotalInstances        = $_.TotalInstances
+            MatchedPMPCProduct    = $_.MatchedPMPCProduct
+            MatchedPMPCProductId  = $_.MatchedPMPCProductId
         }
+    })
 
-        Write-Host ("Saving supported apps results to CSV: {0}" -f $supportedAppsOutputFile) -ForegroundColor Cyan
-        $supportedAppsData | Export-Csv -Path $supportedAppsOutputFile -NoTypeInformation
-    }
-    'json' {
-        Write-Host ("`nSaving matched results to JSON: {0}" -f $matchedOutputFile) -ForegroundColor Cyan
-        if ($hasDeviceName) {
-            $matchedApps | Select-Object DeviceName, MatchedAppInvName, MatchedAppInvVersion, MatchedPMPCProduct, MatchedPMPCProductId | ConvertTo-Json | Out-File -FilePath $matchedOutputFile
-        }
-        else {
-            $matchedApps | Select-Object MatchedAppInvName, MatchedAppInvVersion, MatchedPMPCProduct, MatchedPMPCProductId | ConvertTo-Json | Out-File -FilePath $matchedOutputFile
-        }
-
-        Write-Host ("Saving unmatched results to JSON: {0}" -f $unmatchedOutputRawFile) -ForegroundColor Cyan
-        if ($hasDeviceName) {
-            $unmatchedApps | Select-Object DeviceName, UnmatchedAppInvName, UnmatchedAppInvVersion | ConvertTo-Json | Out-File -FilePath $unmatchedOutputRawFile
-        }
-        else {
-            $unmatchedApps | Select-Object UnmatchedAppInvName, UnmatchedAppInvVersion | ConvertTo-Json | Out-File -FilePath $unmatchedOutputRawFile
-        }
-
-        Write-Host ("Saving unsupported app results to JSON: {0}" -f $unmatchedOutputFile) -ForegroundColor Cyan
-        
-        # Group by UnmatchedAppName and count instances for TotalInstances
-        $uniqueUnmatchedAppNameObjects = $unmatchedApps | Group-Object -Property UnmatchedAppInvName | ForEach-Object {
-            [PSCustomObject]@{
-                UnmatchedAppInvName    = $_.Name
-                UnmatchedAppInvVersion = ($_.Group | Select-Object -ExpandProperty UnmatchedAppInvVersion | Sort-Object -Unique) -join ", "
-                TotalInstances         = $_.Count
-            }
-        }
-
-        $uniqueUnmatchedAppNameObjects | ConvertTo-Json | Out-File -FilePath $unmatchedOutputFile
-
-        # Create supported apps data and export to JSON
-        $supportedAppsData = $instanceCount | ForEach-Object {
-            [PSCustomObject]@{
-                MatchedAppInvName    = $_.MatchedPMPCProduct
-                MatchedAppInvVersion = ($_.MatchedAppVersions -join ", ")
-                TotalInstances       = $_.TotalInstances
-                MatchedPMPCProduct   = $_.MatchedPMPCProduct
-                MatchedPMPCProductId = $_.MatchedPMPCProductId
-            }
-        }
-
-        Write-Host ("Saving supported apps results to JSON: {0}" -f $supportedAppsOutputFile) -ForegroundColor Cyan
-        $supportedAppsData | ConvertTo-Json | Out-File -FilePath $supportedAppsOutputFile
-    }
-}
+Save-Results -Data @($matchedApps | Select-Object -Property $matchedColumns) -Path $matchedOutputFile -Format $FormatChoice -Description 'matched results'
+Save-Results -Data @($unmatchedApps | Select-Object -Property $unmatchedColumns) -Path $unmatchedOutputRawFile -Format $FormatChoice -Description 'unmatched results'
+Save-Results -Data $unsupportedAppsData -Path $unmatchedOutputFile -Format $FormatChoice -Description 'unsupported app results'
+Save-Results -Data $supportedAppsData -Path $supportedAppsOutputFile -Format $FormatChoice -Description 'supported apps results'
 
 # Disconnect from Graph
-if (Get-MgContext) {
+if ((Get-Command -Name Get-MgContext -ErrorAction SilentlyContinue) -and (Get-MgContext)) {
 
-    $disconnectChoice = Read-Host "Do you want to disconnect from Microsoft Graph? (y/n)"
-
-    if ($disconnectChoice -eq 'y') {
-        Disconnect-MgGraph
-       
+    if ($NoPrompt) {
+        Disconnect-MgGraph | Out-Null
+        Write-Host "Disconnected from Microsoft Graph." -ForegroundColor Green
     }
     else {
-        Write-Host "You chose not to disconnect from Microsoft Graph. You can use the Disconnect-MgGraph cmdlet to delete your session manually." -ForegroundColor Yellow
+        $disconnectChoice = Read-Host "Do you want to disconnect from Microsoft Graph? (y/n)"
+
+        if ($disconnectChoice -eq 'y') {
+            Disconnect-MgGraph | Out-Null
+        }
+        else {
+            Write-Host "You chose not to disconnect from Microsoft Graph. You can use the Disconnect-MgGraph cmdlet to delete your session manually." -ForegroundColor Yellow
+        }
     }
 }
